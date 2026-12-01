@@ -97,12 +97,28 @@ jobs:
         include:
           - platform: windows-latest
             args: ""
-            backend_name: ytmd-backend-x86_64-pc-windows-msvc.exe
+            target: x86_64-pc-windows-msvc
+            exe: ".exe"
+          # Oldest supported Ubuntu runner, so the .deb/AppImage link against an older glibc
+          # and run on Ubuntu 22.04 and newer.
+          - platform: ubuntu-22.04
+            args: "--bundles deb,appimage"
+            target: x86_64-unknown-linux-gnu
+            exe: ""
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
+
+      - name: Install Linux build deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config file patchelf libssl-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev \
+            libxdo-dev libasound2-dev libdbus-1-dev
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -127,12 +143,14 @@ jobs:
         run: npm ci
 
       - name: Validate frontend
+        shell: bash
         run: |
           npm test
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/installer-shutdown.test.ps1
+
+      - name: Validate installer hooks
+        if: runner.os == 'Windows'
+        run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/installer-shutdown.test.ps1
 
       - name: Set release version
         id: version
@@ -166,13 +184,17 @@ jobs:
         shell: bash
         run: |
           python -m venv python-backend/.venv
-          source python-backend/.venv/Scripts/activate
+          if [ -f python-backend/.venv/Scripts/activate ]; then
+            source python-backend/.venv/Scripts/activate
+          else
+            source python-backend/.venv/bin/activate
+          fi
           pip install -r python-backend/requirements.txt pyinstaller
           python -m unittest discover -s tests -p 'test_*.py'
           python scripts/setup-playback.py
           mkdir -p src-tauri/binaries
           pyinstaller --noconfirm --onefile \
-            --name ytmd-backend-x86_64-pc-windows-msvc \
+            --name "ytmd-backend-${{ matrix.target }}" \
             --distpath src-tauri/binaries \
             --workpath python-backend/build_tmp \
             --specpath python-backend/build_tmp \
@@ -188,23 +210,24 @@ jobs:
             --copy-metadata bgutil-ytdlp-pot-provider \
             --collect-all pykakasi \
             python-backend/server.py
-          src-tauri/binaries/ytmd-backend-x86_64-pc-windows-msvc.exe --check-playback
+          sidecar="src-tauri/binaries/ytmd-backend-${{ matrix.target }}${{ matrix.exe }}"
+          "$sidecar" --check-playback
           # Ship sidecar next to resources so the installed app can find it
-          cp "src-tauri/binaries/${{ matrix.backend_name }}" \
-            "src-tauri/binaries/ytmd-backend.exe"
           mkdir -p src-tauri/resources
-          cp "src-tauri/binaries/ytmd-backend.exe" src-tauri/resources/ytmd-backend.exe
+          cp "$sidecar" "src-tauri/resources/ytmd-backend${{ matrix.exe }}"
 
       - name: Patch bundle resources for sidecar
         shell: bash
+        env:
+          SIDECAR: resources/ytmd-backend${{ matrix.exe }}
         run: |
           node -e "
           const fs = require('fs');
           const p = 'src-tauri/tauri.conf.json';
           const j = JSON.parse(fs.readFileSync(p, 'utf8'));
           j.bundle.resources = j.bundle.resources || [];
-          if (!j.bundle.resources.includes('resources/ytmd-backend.exe')) {
-            j.bundle.resources.push('resources/ytmd-backend.exe');
+          if (!j.bundle.resources.includes(process.env.SIDECAR)) {
+            j.bundle.resources.push(process.env.SIDECAR);
           }
           fs.writeFileSync(p, JSON.stringify(j, null, 2) + '\n');
           "
@@ -224,7 +247,7 @@ jobs:
 
             Custom YouTube Music desktop client (Tauri 2).
 
-            Windows installers include the Python API backend.
+            Windows installers and the Linux .deb / AppImage include the Python API backend.
             The Android APK (`YTMD-Lite_<version>_android.apk`) bundles the same backend.
             Built from commit ${{ github.sha }}.
 
