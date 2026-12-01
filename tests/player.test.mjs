@@ -174,7 +174,7 @@ test("stop after album advances inside the album and pauses before the next one"
   assert.equal(player.getSnapshot().stopAfterAlbum, undefined);
 });
 
-async function setup(t, fetchImpl = async () => Response.json({ ok: true })) {
+async function setup(t, fetchImpl = async () => Response.json({ ok: true }), { sinkSelection = true } = {}) {
   const audios = [];
   class FakeAudio extends EventTarget {
     src = "";
@@ -202,6 +202,7 @@ async function setup(t, fetchImpl = async () => Response.json({ ok: true })) {
       this.dispatchEvent(new Event("playing"));
     }
   }
+  if (!sinkSelection) delete FakeAudio.prototype.setSinkId; // WebKitGTK on Linux
   globalThis.Audio = FakeAudio;
   globalThis.HTMLMediaElement = { HAVE_FUTURE_DATA: 3 };
   globalThis.MediaError = { MEDIA_ERR_NETWORK: 2, MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 };
@@ -212,6 +213,19 @@ async function setup(t, fetchImpl = async () => Response.json({ ok: true })) {
   t.after(() => player.clearQueue());
   return { player, audios, fetchMock };
 }
+
+test("webviews without setSinkId play through the default output", async (t) => {
+  const { player, audios } = await setup(t, undefined, { sinkSelection: false });
+  assert.equal(player.canSelectAudioOutput(), false);
+  await player.applySinkId("", "System default");
+  await assert.rejects(player.applySinkId("speaker-2", "Speakers"), /default audio output/);
+  assert.deepEqual(await player.listAudioOutputs(), [{ id: "", label: "System default" }]);
+  await player.playItems([track("a")]);
+  assert.equal(audios[0].src, "/audio-stream/a");
+  assert.equal(audios[0].paused, false);
+  assert.equal(player.getSnapshot().trackState, "Playing");
+  assert.deepEqual(player.getPreferredSink(), { id: "", label: "System default" });
+});
 
 test("playing prepares only the next song, and queue edits replace preparation", async (t) => {
   const { player, fetchMock } = await setup(t);

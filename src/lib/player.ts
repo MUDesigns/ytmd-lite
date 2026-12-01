@@ -622,7 +622,12 @@ async function loadCurrent(autoplay: boolean, resumeAt = 0, recovering = false) 
     playbackTiming = { videoId: item.videoId, started, resolved: performance.now() };
     a.src = src;
     a.volume = volume / 100;
-    await applySinkId(preferredSinkId);
+    try {
+      await applySinkId(preferredSinkId);
+    } catch (e) {
+      // A missing or unplugged output device must not stop the song; play on the default.
+      console.warn("[player] keeping default audio output:", errMsg(e));
+    }
     signal.throwIfAborted();
     a.load();
     sync("Buffering");
@@ -825,6 +830,8 @@ export async function setVolume(v: number) {
 }
 
 export async function listAudioOutputs(): Promise<Array<{ id: string; label: string }>> {
+  // Without setSinkId no other device could be used, so don't ask for microphone access.
+  if (!canSelectAudioOutput()) return [{ id: "", label: "System default" }];
   // Labels are blank until we unlock device access once.
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
@@ -848,14 +855,23 @@ export function getPreferredSink(): { id: string; label: string } {
   return { id: preferredSinkId, label: sinkLabel };
 }
 
+/** False on WebKitGTK (Linux): it has no setSinkId, so audio follows the system default output. */
+export function canSelectAudioOutput(): boolean {
+  return typeof (ensureAudio() as HTMLAudioElement & { setSinkId?: unknown }).setSinkId === "function";
+}
+
 export async function applySinkId(deviceId: string, label?: string) {
-  preferredSinkId = deviceId || "";
-  if (label !== undefined) sinkLabel = label || (preferredSinkId ? sinkLabel : "System default");
   const a = ensureAudio();
   const anyA = a as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
   if (typeof anyA.setSinkId !== "function") {
-    throw new Error("This WebView cannot route audio to a specific device (setSinkId missing)");
+    // Without setSinkId the system default is the only output, which needs no switching.
+    preferredSinkId = "";
+    sinkLabel = "System default";
+    if (deviceId) throw new Error("This system plays through its default audio output; change it in your sound settings");
+    return;
   }
+  preferredSinkId = deviceId || "";
+  if (label !== undefined) sinkLabel = label || (preferredSinkId ? sinkLabel : "System default");
   try {
     await anyA.setSinkId(preferredSinkId);
   } catch (e) {

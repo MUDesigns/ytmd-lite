@@ -190,7 +190,7 @@ pub fn refresh_audio_outputs(app: &AppHandle) -> Result<(), String> {
         "devices": devices,
         "setSinkId": true,
         "error": if devices.len() <= 1 {
-            Some("No output devices reported by the OS. Check Windows sound settings.")
+            Some("No output devices reported by the OS. Check your sound settings.")
         } else {
             None
         },

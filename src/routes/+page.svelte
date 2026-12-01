@@ -172,6 +172,8 @@
     { id: "", label: "System default" },
   ]);
   let audioListError = $state<string | null>(null);
+  // WebKitGTK (Linux) has no setSinkId: playback always follows the system default output.
+  const audioSelectable = playerCtl.canSelectAudioOutput();
 
   let homeData = $state<BrowseResult | null>(null);
   let exploreData = $state<BrowseResult | null>(null);
@@ -397,6 +399,7 @@
           devices?: Array<{ id: string; label: string }>;
           error?: string;
         }>("audio-devices", (e) => {
+          if (!audioSelectable) return; // These OS devices could not be selected here.
           audioListError = e.payload.error ?? null;
           if (e.payload.devices?.length) audioDevices = e.payload.devices;
         }),
@@ -2146,21 +2149,28 @@
           <h2 class="settings-label">Audio</h2>
           <label class="block">
             <span>Audio output</span>
-            <select value={audioDeviceId} onchange={onAudioDeviceChange}>
-              {#each audioDevices as d}
-                <option value={d.id}>{d.label}</option>
-              {/each}
-            </select>
-            <span class="muted">Uses the browser setSinkId API so playback follows this device.</span>
+            {#if audioSelectable}
+              <select value={audioDeviceId} onchange={onAudioDeviceChange}>
+                {#each audioDevices as d}
+                  <option value={d.id}>{d.label}</option>
+                {/each}
+              </select>
+              <span class="muted">Uses the browser setSinkId API so playback follows this device.</span>
+            {:else}
+              <select disabled><option>System default</option></select>
+              <span class="muted">Playback follows your system's default output. Change it in your sound settings.</span>
+            {/if}
           </label>
-          {#if audioListError}
-            <div class="callout error">{audioListError}</div>
+          {#if audioSelectable}
+            {#if audioListError}
+              <div class="callout error">{audioListError}</div>
+            {/if}
+            <div class="row-actions">
+              <button class="btn" onclick={refreshAudioDevices}>Refresh devices</button>
+              <button class="btn" onclick={resetAudio}>Reset to default</button>
+            </div>
+            <p class="muted">Current: {audioLabel}</p>
           {/if}
-          <div class="row-actions">
-            <button class="btn" onclick={refreshAudioDevices}>Refresh devices</button>
-            <button class="btn" onclick={resetAudio}>Reset to default</button>
-          </div>
-          <p class="muted">Current: {audioLabel}</p>
         </section>
 
         <p class="muted path">Config: {configPath}</p>
