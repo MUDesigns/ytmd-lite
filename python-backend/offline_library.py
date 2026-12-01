@@ -43,6 +43,8 @@ class OfflineLibrary:
         self.clock = clock
         self.lock = threading.Lock()
         self.wake = threading.Condition(self.lock)
+        # Serializes read-modify-write of song sidecars between workers and API calls.
+        self.meta_lock = threading.RLock()
         self.queue = OrderedDict()   # video_id -> meta, in request order
         self.active = {}             # video_id -> {"progress": float, "cancelled": bool}
         self.failed = OrderedDict()  # video_id -> {"meta": meta, "error": str}
@@ -94,20 +96,29 @@ class OfflineLibrary:
             return None
 
     def _write_json(self, path, data):
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False)
-        os.replace(tmp, path)
+        # A per-writer temp name, so concurrent writers never rename each other's file away.
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, ensure_ascii=False)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
     def read_meta(self, video_id):
         return self._read_json(self.meta_path(video_id))
 
     def _save_meta(self, video_id, meta, **updates):
-        current = self.read_meta(video_id) or {}
-        current.update(self.clean_meta(video_id, {**current, **(meta or {})}))
-        current.update(updates)
-        self._write_json(self.meta_path(video_id), current)
-        return current
+        with self.meta_lock:
+            current = self.read_meta(video_id) or {}
+            current.update(self.clean_meta(video_id, {**current, **(meta or {})}))
+            current.update(updates)
+            self._write_json(self.meta_path(video_id), current)
+            return current
 
     def is_downloaded(self, video_id):
         return self.audio_path(video_id) is not None
@@ -165,13 +176,15 @@ class OfflineLibrary:
             pass
         removed = 0
         for video_id in manifest.get("videoIds", []):
-            with self.lock:
-                pending = self.queue.get(video_id) or (self.active.get(video_id) or {}).get("meta") or {}
-            meta = self.read_meta(video_id) or {}
-            if meta.get("pinned") or pending.get("pinned") or self._referenced(video_id, ignore_key=key):
-                continue
-            self.cancel(video_id)
-            removed += self._delete_files(video_id)
+            # Under meta_lock a finishing download cannot drop a pin between these checks.
+            with self.meta_lock:
+                with self.lock:
+                    pending = self.queue.get(video_id) or (self.active.get(video_id) or {}).get("meta") or {}
+                meta = self.read_meta(video_id) or {}
+                if meta.get("pinned") or pending.get("pinned") or self._referenced(video_id, ignore_key=key):
+                    continue
+                self.cancel(video_id)
+                removed += self._delete_files(video_id)
         self._bump()
         return {"removed": removed}
 
@@ -182,29 +195,36 @@ class OfflineLibrary:
         if not video_id:
             raise ValueError("Missing video id")
         meta = self.clean_meta(video_id, meta)
-        if self.is_downloaded(video_id):
+        # Decide and record the pin atomically with respect to a download finishing,
+        # which saves the sidecar and leaves `active` under the same meta_lock.
+        with self.meta_lock:
+            with self.lock:
+                if video_id in self.queue:
+                    self.queue[video_id]["pinned"] = True
+                    return {"status": "queued"}
+                if video_id in self.active:
+                    self.active[video_id]["meta"]["pinned"] = True
+                    return {"status": "downloading"}
+                if not self.audio_path(video_id):
+                    self.failed.pop(video_id, None)
+                    self.queue[video_id] = {**meta, "pinned": True}
+                    self.wake.notify_all()
+                    self._bump_locked()
+                    return {"status": "queued"}
             self._save_meta(video_id, meta, pinned=True)
-            self._bump()
-            return {"status": "done"}
-        with self.lock:
-            if video_id in self.queue:
-                self.queue[video_id]["pinned"] = True
-                return {"status": "queued"}
-            if video_id in self.active:
-                self.active[video_id]["meta"]["pinned"] = True
-                return {"status": "downloading"}
-        self.enqueue([{**meta, "pinned": True}])
-        return {"status": "queued"}
+        self._bump()
+        return {"status": "done"}
 
     def unpin(self, video_id):
         """Forget a song downloaded on its own; collections keep their copies."""
-        self.cancel(video_id)
-        meta = self.read_meta(video_id)
-        if meta and self._referenced(video_id):
-            self._save_meta(video_id, meta, pinned=False)
-            self._bump()
-            return {"removed": 0}
-        removed = self._delete_files(video_id)
+        with self.meta_lock:
+            self.cancel(video_id)
+            meta = self.read_meta(video_id)
+            if meta and self._referenced(video_id):
+                self._save_meta(video_id, meta, pinned=False)
+                self._bump()
+                return {"removed": 0}
+            removed = self._delete_files(video_id)
         self._bump()
         return {"removed": removed}
 
@@ -304,25 +324,31 @@ class OfflineLibrary:
         except Exception as exc:  # noqa: BLE001 - any extractor failure is reported to the user
             error = str(exc) or type(exc).__name__
             logging.warning("[offline] %s failed: %s", video_id, error)
-        with self.lock:
-            entry = self.active.pop(video_id)
-            cancelled = entry["cancelled"]
-            pinned = bool(entry["meta"].get("pinned"))
-        if cancelled:
-            self._delete_files(video_id)
-        elif error:
-            self._delete_files(video_id)
+        if not error and self.fetch_image and meta.get("thumbnail"):
+            try:
+                self.fetch_image(meta["thumbnail"])
+            except Exception as exc:  # noqa: BLE001 - artwork is optional
+                logging.info("[offline] artwork for %s not cached: %s", video_id, exc)
+        # Until the sidecar is saved, a pin lives only in the active entry. Saving it and
+        # leaving `active` under meta_lock means pin(), unpin() and remove_collection()
+        # see the song either as active or as saved on disk, never in between.
+        with self.meta_lock:
+            if not error:
+                with self.lock:
+                    entry = self.active[video_id]
+                    cancelled = entry["cancelled"]
+                    pinned = bool(entry["meta"].get("pinned"))
+                if not cancelled:
+                    existing = self.read_meta(video_id) or {}
+                    self._save_meta(video_id, meta, pinned=pinned or bool(existing.get("pinned")),
+                                    downloadedAt=int(self.clock()))
             with self.lock:
-                self.failed[video_id] = {"meta": meta, "error": error[:300]}
-        else:
-            existing = self.read_meta(video_id) or {}
-            self._save_meta(video_id, meta, pinned=pinned or bool(existing.get("pinned")),
-                            downloadedAt=int(self.clock()))
-            if self.fetch_image and meta.get("thumbnail"):
-                try:
-                    self.fetch_image(meta["thumbnail"])
-                except Exception as exc:  # noqa: BLE001 - artwork is optional
-                    logging.info("[offline] artwork for %s not cached: %s", video_id, exc)
+                entry = self.active.pop(video_id)
+                cancelled = entry["cancelled"]
+                if error and not cancelled:
+                    self.failed[video_id] = {"meta": meta, "error": error[:300]}
+            if cancelled or error:
+                self._delete_files(video_id)
         self._bump()
 
     # ── Reporting ─────────────────────────────────────────────────────────────
