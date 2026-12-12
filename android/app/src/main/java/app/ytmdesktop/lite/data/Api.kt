@@ -266,6 +266,15 @@ object Api {
         }, timeoutMs = 60_000)
     }
 
+    /** Push cookies rotated by the session-keeper WebView so the stored login does not go stale. */
+    suspend fun refreshCookies(cookie: String, userAgent: String, profile: String) {
+        api("/auth/refresh-cookies", buildJsonObject {
+            put("cookie", cookie)
+            put("user_agent", userAgent)
+            put("profile_name", profile)
+        }, timeoutMs = 20_000)
+    }
+
     /** Local profile: anonymous YTMusic for home, search, and radio without a Google account. */
     suspend fun createGuestProfile() {
         api("/auth/local-create", buildJsonObject { put("displayName", "Guest") })

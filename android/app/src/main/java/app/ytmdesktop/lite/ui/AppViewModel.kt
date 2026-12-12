@@ -22,6 +22,7 @@ import app.ytmdesktop.lite.data.SearchFilter
 import app.ytmdesktop.lite.data.Sharing
 import app.ytmdesktop.lite.data.toQueueItem
 import app.ytmdesktop.lite.playback.Downloads
+import app.ytmdesktop.lite.auth.SessionKeeper
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -97,6 +98,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val isSearching: Boolean get() = panel == Panel.search
 
     init {
+        keepSessionAlive()
         viewModelScope.launch { Account.likedIds.collect { likedIds = it } }
         viewModelScope.launch {
             // Offline collection pages follow the download index as tracks finish or are removed.
@@ -139,8 +141,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         guest = auth.valid == true && auth.type == "local"
         authProfile = auth.profile
         Account.setSignedIn(signedIn)
-        if (signedIn) Account.loadLikes()
+        if (signedIn) {
+            // Sync rotated cookies first: the stored ones may have gone stale while the app was closed.
+            val profile = auth.profile
+            if (profile != null) SessionKeeper.refresh(getApplication(), profile)
+            Account.loadLikes()
+        }
         loadPanel(panel, force = true)
+    }
+
+    private fun keepSessionAlive() = viewModelScope.launch {
+        while (true) {
+            delay(20 * 60_000L)
+            val profile = authProfile
+            if (signedIn && profile != null) SessionKeeper.refresh(getApplication(), profile)
+        }
     }
 
     // ── Navigation ───────────────────────────────────────────────────────────
