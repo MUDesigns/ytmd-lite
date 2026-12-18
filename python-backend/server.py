@@ -25,6 +25,52 @@ if __name__ == "__main__" and "--check-playback" in sys.argv:
         print(json.dumps({"playbackDependencies": "ok", "providers": providers}))
     sys.exit(0)
 
+
+# YouTube now ships some home shelves (e.g. "Speed dial") with a `sectionHeaderViewModel`
+# header instead of `musicCarouselShelfBasicHeaderRenderer`. ytmusicapi's parse_mixed_content
+# reads the title from the latter unconditionally, so one such shelf failed the whole home
+# feed. Rewrite unfamiliar headers into the shape it expects before it parses the rows.
+def _patch_ytmusicapi_shelf_headers():
+    import ytmusicapi.mixins.browsing as _ytm_browsing
+
+    original = _ytm_browsing.parse_mixed_content
+
+    def _header_title(header):
+        if not isinstance(header, dict):
+            return ""
+        vm = header.get("sectionHeaderViewModel")
+        if isinstance(vm, dict):
+            headline = vm.get("headline")
+            if isinstance(headline, dict):
+                return headline.get("content") or ""
+        # Any other renderer: take the first title run we can find.
+        for renderer in header.values():
+            if isinstance(renderer, dict):
+                runs = (renderer.get("title") or {}).get("runs") or []
+                if runs and isinstance(runs[0], dict):
+                    return runs[0].get("text") or ""
+        return ""
+
+    def parse_mixed_content(rows):
+        for row in rows or []:
+            if not isinstance(row, dict) or not row or "musicDescriptionShelfRenderer" in row:
+                continue
+            shelf = next(iter(row.values()))
+            if not isinstance(shelf, dict) or "contents" not in shelf:
+                continue
+            header = shelf.get("header")
+            if isinstance(header, dict) and "musicCarouselShelfBasicHeaderRenderer" in header:
+                continue
+            shelf["header"] = {"musicCarouselShelfBasicHeaderRenderer": {
+                "title": {"runs": [{"text": _header_title(header)}]}
+            }}
+        return original(rows)
+
+    _ytm_browsing.parse_mixed_content = parse_mixed_content
+
+
+_patch_ytmusicapi_shelf_headers()
+
 app = Flask(__name__)
 CORS(app, origins=[
     "http://localhost:1420",    # YTMD Lite Tauri dev
@@ -3968,7 +4014,7 @@ def get_home():
             # the whole endpoint fail intermittently while every other view kept working.
             if not section:
                 continue
-            title = section.get("title", "")
+            title = section.get("title") or ""
             contents = section.get("contents") or []
             section_is_podcast = _is_podcast_section(title)
             items = []
