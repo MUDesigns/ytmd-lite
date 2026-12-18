@@ -12,8 +12,17 @@ ROOT = Path(__file__).resolve().parents[1]
 VERSION = "1.3.1"  # Must match python-backend/requirements.txt.
 
 
-def run(args, cwd=ROOT):
-    subprocess.run([str(a) for a in args], cwd=cwd, check=True)
+def run(args, cwd=ROOT, attempts=1):
+    for attempt in range(1, attempts + 1):
+        try:
+            subprocess.run([str(a) for a in args], cwd=cwd, check=True)
+            return
+        except subprocess.CalledProcessError:
+            if attempt == attempts:
+                raise
+            print(f"{args[1] if len(args) > 1 else args[0]} failed (attempt {attempt}/{attempts}); retrying",
+                  flush=True)
+            time.sleep(15 * attempt)
 
 
 def check_generator(runtime, server):
@@ -67,7 +76,11 @@ def main():
     main_source = main_path.read_text()
     main_path.write_text(main_source.replace('host: "::"', 'host: "127.0.0.1"')
                          .replace('host: "0.0.0.0"', 'host: "127.0.0.1"'))
-    run([npm, "ci"], server)
+    # canvas downloads its prebuilt binary from GitHub during install. When that request
+    # drops (CI runners lose GitHub connections intermittently) it falls back to a source
+    # build that needs system image headers, and a source build would also tie the shipped
+    # app to the build machine's libraries. Retry so the prebuilt binary is the one used.
+    run([npm, "ci"], server, attempts=3)
     run([node, server / "node_modules/typescript/bin/tsc"], server)
     run([npm, "prune", "--omit=dev"], server)
     resources = ROOT / "src-tauri/resources"
