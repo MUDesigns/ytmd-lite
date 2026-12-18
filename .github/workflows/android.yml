@@ -35,10 +35,10 @@ jobs:
       VERSION: ${{ inputs.version }}
       RELEASE_TAG: ${{ inputs.release-tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -46,12 +46,12 @@ jobs:
       # Chaquopy compiles the shared python-backend with a matching host Python.
       - name: Setup Python
         id: python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
 
       - name: Install Android SDK platform
         run: |
@@ -114,7 +114,7 @@ jobs:
           ls -la dist
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ytmd-lite-android
           path: android/dist/*
